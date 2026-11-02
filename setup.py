@@ -10,6 +10,7 @@ setup(
             Extension("smooth_streaming", ["src/smooth_streaming.py"]),
             Extension("subtitles", ["src/subtitles.py"]),
             Extension("media_mux", ["src/media_mux.py"]),
+            Extension("hls_streaming", ["src/hls_streaming.py"]),
         ],
         compiler_directives={
             "language_level": "3",

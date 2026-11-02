@@ -1,6 +1,6 @@
 # shaka-proxy
 
-`shaka-proxy` es un proxy para convertir streams **MPEG-DASH** en una salida **MPEG-TS o HLS** que se pueda abrir directamente con VLC, ffplay u otros reproductores IPTV.
+`shaka-proxy` es un proxy para convertir streams **MPEG-DASH, Smooth Streaming o HLS** en una salida **MPEG-TS o HLS** que se pueda abrir directamente con VLC, ffplay u otros reproductores IPTV.
 
 Está pensado sobre todo para streams DASH en directo. El proxy lee el MPD, selecciona las pistas de vídeo y audio, descarga los fragmentos que van apareciendo y, si el contenido usa **CENC/ClearKey**, utiliza **Shaka Packager** para descifrarlo con las claves que se hayan configurado. Después **FFmpeg** remultiplexa el resultado a MPEG-TS sin volver a codificar el vídeo.
 
@@ -45,6 +45,7 @@ Actualmente el proxy incluye, entre otras cosas:
 
 - DASH en directo a MPEG-TS.
 - **Smooth Streaming (ISM/ISML)** en directo, con la misma salida MPEG-TS/HLS, incluido PlayReady/PIFF con clave del usuario.
+- **HLS de entrada** (`.m3u8`/`.m3u`): listas maestras y de medios, MPEG-TS y fMP4, AES-128 y SAMPLE-AES con claves proporcionadas.
 - Resolución de `BaseURL` en los niveles MPD, Period, AdaptationSet y Representation.
 - Salida HLS.
 - Streams CENC/ClearKey mediante Shaka Packager.
@@ -78,6 +79,7 @@ Actualmente el proxy incluye, entre otras cosas:
 - [Cómo funciona](#cómo-funciona)
 - [DASH, CENC y ClearKey](#dash-cenc-y-clearkey)
 - [Smooth Streaming (ISM/ISML)](#smooth-streaming-ismisml)
+- [HLS de entrada](#hls-de-entrada)
 - [Qué hace Shaka Packager](#qué-hace-shaka-packager)
 - [Qué hace FFmpeg](#qué-hace-ffmpeg)
 - [Sincronía de audio y vídeo](#sincronía-de-audio-y-vídeo)
@@ -241,6 +243,20 @@ Los fragmentos cifrados (`senc` o la caja `uuid` PIFF, AES-CTR) se descifran en 
 Se pasan todas las pistas de audio AAC (`AACL`/`AACH`), AC-3 y E-AC-3 (`AC-3`/`EC-3`) y todas las de subtítulos TTML (ver [Subtítulos](#subtítulos)). Limitaciones de Smooth: vídeo solo H.264 (sin HEVC), y la calidad de vídeo se elige al arrancar la sesión.
 
 ---
+
+# HLS de entrada
+
+Las URLs cuya ruta termina en `.m3u8` o `.m3u` se procesan como HLS. Se admiten listas maestras, selección de calidad con `max_height`, audio integrado o separado, segmentos MPEG-TS y fMP4 con `EXT-X-MAP`, y recursos con `EXT-X-BYTERANGE`. Los redirects determinan la base de las URLs relativas y se conservan las consultas firmadas de cada recurso.
+
+El cifrado **AES-128** admite claves binarias de 16 bytes desde una URI HTTP(S), IV explícito o derivado de `MEDIA-SEQUENCE`, rotación de claves y `METHOD=NONE`. **SAMPLE-AES en MPEG-TS H.264/AAC**, como el ejemplo `mvhls.m3u`, admite claves KID/KEY en `#KODIPROP:inputstream.adaptive.license_key`. Los descriptores `skd://` del ejemplo aportan KID e IV; el proxy usa la clave configurada, sin solicitar licencias FairPlay. Un KID explícito sin su clave produce un error, sin probar otra clave.
+
+Las salidas siguen siendo `/live/<id>/stream.ts` y `/live/<id>/index.m3u8`. El estado muestra `HLS · DRM` o `HLS · CLEAR`, con el método de cifrado en el detalle. Usa el mismo egress, proxy, headers y opción `cdn_token_enabled` que DASH/Smooth.
+
+HLS requiere **FFmpeg y FFprobe** en el mismo directorio. FFmpeg recibe únicamente listas, medios y claves locales; el proxy realiza todas las descargas. Los archivos de claves tienen permisos `0600` y se eliminan al terminar cada fragmento, incluso si falla o se cancela. Se conservan como máximo 32 descriptores por pista, la caché de salida respeta `hls_window`, y al cerrar la sesión se elimina su contenido. No se guarda el historial del directo.
+
+Esta entrada sigue segmentos completos de directo; no implementa partes LL-HLS, subtítulos HLS, negociación de licencias DRM ni reproducción VOD/catchup. SAMPLE-AES en fMP4 depende del soporte de cifrado de FFmpeg y no está validado por estas pruebas.
+
+La interpretación de manifiestos sigue [RFC 8216](https://www.rfc-editor.org/rfc/rfc8216). El manejo de claves de prueba FairPlay usa el formato `identity` descrito por [Apple TN2454](https://developer.apple.com/library/archive/technotes/tn2454/_index.html).
 
 # Qué hace Shaka Packager
 

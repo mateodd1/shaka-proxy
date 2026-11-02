@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DASH y Smooth Streaming (cabeceras + claves) -> HLS/MPEG-TS on-demand, con DVR de 2h."""
+"""DASH, Smooth y HLS (cabeceras + claves) -> HLS/MPEG-TS on-demand."""
 from __future__ import annotations
 
 import asyncio
@@ -45,6 +45,7 @@ import cython
 import smooth_streaming as smooth
 import subtitles
 import media_mux
+import hls_streaming as hls
 
 
 def _home() -> Path:
@@ -700,6 +701,7 @@ class Channel:
     is_smooth: bool = False
     logo: str = ""
     tvg_id: str = ""
+    is_hls: bool = False
 
 
 def parse_logo(extinf: str) -> str:
@@ -748,7 +750,7 @@ class Playlist:
         log.info("playlist recargada: %s canales", len(self.channels))
 
     def _parse(self, default_ua: str, default_referer: str) -> None:
-        text = self.path.read_text(encoding="utf-8", errors="replace")
+        text = self.path.read_text(encoding="utf-8-sig", errors="replace")
         header = "#EXTM3U"
         channels: list[Channel] = []
         used: set[str] = set()
@@ -795,6 +797,7 @@ class Playlist:
                     extra_headers=dict(extra),
                     is_dash=".mpd" in url.lower(),
                     is_smooth=".mpd" not in url.lower() and smooth.is_smooth_url(url),
+                    is_hls=urlparse(url).path.lower().endswith((".m3u8", ".m3u")),
                     logo=parse_logo(extinf),
                     tvg_id=parse_tvg_id(extinf),
                 )
@@ -2108,6 +2111,243 @@ class ChannelSession:
             raise web.HTTPBadGateway(text="el canal no arranco a tiempo")
 
 
+class HLSSession(ChannelSession):
+    """Follow HLS with the same producer, bounded TS window and idle cleanup."""
+
+    def __init__(self, ch: Channel, cfg: dict, origin: DashOrigin):
+        super().__init__(ch, cfg, origin)
+        self.hls_streams = []
+        self.hls_segments = {}
+        self.hls_audio = []
+
+    async def stop(self) -> None:
+        await super().stop()
+        self.hls_streams.clear()
+        self.hls_segments.clear()
+        self.hls_audio.clear()
+
+    async def _hls_get(self, url: str) -> tuple[bytes, str]:
+        status, body, final = await self.origin._get(url, self.origin.headers_for(self.ch))
+        if status != 200:
+            raise web.HTTPBadGateway(text=f"HLS HTTP {status}")
+        return body, final
+
+    async def _recover_origin(self) -> None:
+        await super()._recover_origin()
+        self.hls_streams.clear()
+
+    def _hls_timeline(self, segments, previous, anchor=None):
+        by_seq = {segment.sequence: t for t, segment in previous.items()}
+        result = {}
+        first = segments[0]
+        if first.timestamp is not None:
+            cursor = first.timestamp
+        elif first.sequence in by_seq:
+            cursor = by_seq[first.sequence]
+        elif previous:
+            last_t, last = max(previous.items())
+            cursor = last_t + (first.sequence - last.sequence) * last.duration
+        elif anchor:
+            at, reference = min(anchor.items())
+            cursor = at + (first.sequence - reference.sequence) * reference.duration
+        else:
+            cursor = first.sequence * first.duration
+        for segment in segments:
+            # Preserve the established clock when a sliding playlist overlaps.
+            cursor = by_seq.get(segment.sequence, segment.timestamp if segment.timestamp is not None else cursor)
+            result[cursor] = segment
+            cursor += segment.duration
+        return result
+
+    async def refresh(self) -> None:
+        async with self.refresh_lock:
+            if self.video and time.monotonic() - self.mpd_at < 1:
+                return
+            try:
+                if not self.hls_streams:
+                    body, base = await self._hls_get(self.ch.url)
+                    variant, audio = hls.select_master(body, base, int(self.cfg.get("max_height", 0)))
+                    self.hls_streams = [variant or {"URI": base}] + audio
+                responses = await gather_owned(*[self._hls_get(item["URI"]) for item in self.hls_streams])
+                parsed = [hls.parse_media(body, base) for body, base in responses]
+                if not parsed[0]:
+                    raise hls.HLSError("HLS sin segmentos completos")
+                video_segments = self._hls_timeline(parsed[0], self.hls_segments)
+                audio_segments = [self._hls_timeline(segments,
+                    self.hls_audio[i] if i < len(self.hls_audio) else {}, video_segments)
+                    for i, segments in enumerate(parsed[1:]) if segments]
+                if len(audio_segments) != len(parsed) - 1:
+                    raise hls.HLSError("HLS sin segmentos de audio")
+                variant = self.hls_streams[0]
+                height = int(variant.get("RESOLUTION", "0x0").split("x")[-1])
+                scheme = next((s.key.method for s in parsed[0] if s.key.method != "NONE"), "")
+                video = DashTrack("video", variant["URI"], 1_000_000, "", "", None,
+                    [(t, s.duration) for t, s in video_segments.items() if not s.gap],
+                    height=height, bandwidth=int(variant.get("BANDWIDTH", 0)),
+                    fps=float(variant.get("FRAME-RATE", 0)), protection_scheme=scheme)
+                audios = [DashTrack("audio", item["URI"], 1_000_000, "", "", None,
+                    [(t, s.duration) for t, s in segments.items() if not s.gap],
+                    lang=item.get("LANGUAGE", "und"),
+                    protection_scheme=next((s.key.method for s in segments.values() if s.key.method != "NONE"), ""))
+                    for item, segments in zip(self.hls_streams[1:], audio_segments)]
+                self.hls_segments, self.hls_audio = video_segments, audio_segments
+                self.video, self.audios = video, audios
+                self.mpd_at = time.monotonic()
+            except (hls.HLSError, ValueError, KeyError) as exc:
+                raise web.HTTPBadGateway(text=f"HLS no valido: {exc}") from None
+
+    def closed_entries(self) -> list[tuple[int, int]]:
+        # Unlike a DASH timeline, every EXTINF URI denotes a complete segment.
+        return self.video.entries if self.video else []
+
+    async def _hls_resource(self, resource) -> bytes:
+        headers = self.origin.headers_for(self.ch)
+        if resource.length:
+            headers["Range"] = f"bytes={resource.offset}-{resource.offset + resource.length - 1}"
+        status, body, _ = await self.origin._get(resource.url, headers)
+        if resource.length and status == 200:
+            body = body[resource.offset:resource.offset + resource.length]
+        if status not in (200, 206) or not body or (resource.length and len(body) != resource.length):
+            raise web.HTTPBadGateway(text=f"recurso HLS HTTP {status}")
+        return body
+
+    async def _hls_key_file(self, key, directory: Path, name: str) -> str:
+        if key.method == "NONE":
+            return ""
+        data = hls.configured_key(key, self.ch.keys)
+        if data is None:
+            if not key.uri:
+                raise hls.HLSError("HLS sin URI de clave")
+            data = await self._hls_resource(hls.Resource(key.uri))
+        if len(data) != 16:
+            raise hls.HLSError("respuesta de clave HLS debe tener 16 bytes")
+        path = directory / name
+        path.touch(mode=0o600)
+        path.write_bytes(data)
+        return name
+
+    async def _hls_local_input(self, segments, directory: Path, prefix: str) -> Path:
+        output = []
+        for i, segment in enumerate(segments):
+            stem = f"{prefix}-{i}"
+            media_name = stem + (".m4s" if segment.init else ".ts")
+            data = await self._hls_resource(segment.resource)
+            if segment.key.method == "SAMPLE-AES" and not segment.init:
+                data = await asyncio.to_thread(hls.finish_sample_aes_ts, data)
+            (directory / media_name).write_bytes(data)
+            data = b""
+            key_name = await self._hls_key_file(segment.key, directory, stem + ".key")
+            init_name = init_key_name = ""
+            if segment.init:
+                init_name = stem + "-init.mp4"
+                (directory / init_name).write_bytes(await self._hls_resource(segment.init))
+                init_key_name = await self._hls_key_file(segment.init_key, directory, stem + "-init.key")
+            playlist = hls.local_playlist(segment, media_name, key_name, init_name, init_key_name).splitlines()
+            if i == 0:
+                output.extend(playlist[:-1])
+            else:
+                if segment.discontinuity != segments[i - 1].discontinuity:
+                    output.append("#EXT-X-DISCONTINUITY")
+                output.extend(playlist[4:-1])
+        output.append("#EXT-X-ENDLIST")
+        path = directory / f"{prefix}.m3u8"
+        path.write_text("\n".join(output) + "\n")
+        return path
+
+    async def _hls_input_clock(self, path: Path):
+        probe = str(Path(self.cfg["ffmpeg"]).with_name("ffprobe"))
+        rc, data, _err = await run_cmd_out([
+            probe, "-v", "error", "-protocol_whitelist", "file,crypto,data",
+            "-allowed_extensions", "ALL", "-show_packets", "-show_entries",
+            "format=start_time:stream=index,codec_type,start_time:packet=stream_index,pts_time",
+            "-of", "json", str(path)])
+        if rc:
+            raise web.HTTPBadGateway(text="no se pudo leer el reloj HLS")
+        info = json.loads(data)
+        start = float(info["format"]["start_time"])
+        video = next((float(s["start_time"]) for s in info["streams"] if s["codec_type"] == "video"), start)
+        audio_index = next((s["index"] for s in info["streams"] if s["codec_type"] == "audio"), None)
+        audio_pts = [float(p["pts_time"]) for p in info.get("packets", [])
+                     if p["stream_index"] == audio_index and "pts_time" in p]
+        return start, video, audio_pts
+
+    async def _remux(self, t: int) -> Path:
+        if self.stopped:
+            raise web.HTTPBadGateway(text="canal parado")
+        await self.refresh()
+        out = self.hls_dir / f"seg_{t}.ts"
+        if out.is_file() and out.stat().st_size > MIN_SEGMENT_BYTES:
+            return out
+        async with self._segment_work(t):
+            if out.is_file() and out.stat().st_size > MIN_SEGMENT_BYTES:
+                return out
+            segment = self.hls_segments.get(t)
+            if segment is None or segment.gap:
+                raise web.HTTPNotFound(text="segmento HLS fuera del manifiesto")
+            groups = [[segment]]
+            for audio in self.hls_audio:
+                covering_entries = [(at, s) for at, s in audio.items()
+                                    if at < t + segment.duration + 1_000_000
+                                    and at + s.duration > t - 1_000_000]
+                covering = [s for _, s in covering_entries]
+                if not covering or any(s.gap for s in covering):
+                    raise web.HTTPBadGateway(text="audio HLS no disponible")
+                groups.append(covering)
+            directory = self.hls_dir / f".tmp-{t}"
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            queued = time.monotonic()
+            sem = self.origin.work_sem
+            async with (sem.slot(self.watched()) if isinstance(sem, PrioritySemaphore) else sem):
+                started = time.monotonic()
+                self.download_wait_s = started - queued
+                inputs = await gather_owned(*[self._hls_local_input(group, directory, f"in{i}")
+                                             for i, group in enumerate(groups)])
+                self.download_s = time.monotonic() - started
+            started = time.monotonic()
+            if self.ts_origin_t is None:
+                self.ts_origin_t = t
+            # HLS media time and TS PTS have different epochs. Anchor video to
+            # EXTINF time and preserve the original audio/video PTS difference;
+            # independently zeroing each segment produces boundary jitter.
+            clocks = await gather_owned(*[self._hls_input_clock(path) for path in inputs])
+            video_start, video_pts, _ = clocks[0]
+            offset = 1 + (t - self.ts_origin_t) / 1_000_000 - (video_pts - video_start)
+            command = [self.cfg["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                       "-copyts", "-start_at_zero"]
+            for path, (input_start, _, _audio_pts) in zip(inputs, clocks):
+                command += ["-threads", "1", "-protocol_whitelist", "file,crypto,data",
+                            "-allowed_extensions", "ALL", "-itsoffset", f"{input_start-video_start:.6f}",
+                            "-i", str(path)]
+            command += ["-map", "0:v:0"]
+            if len(inputs) == 1:
+                command += ["-map", "0:a?"]
+            else:
+                for i, track in enumerate(self.audios, 1):
+                    command += ["-map", f"{i}:a:0", f"-metadata:s:a:{i-1}", f"language={iso639(track.lang)}"]
+                    timestamps = clocks[i][2]
+                    first = sum(pts < video_pts - .000001 for pts in timestamps)
+                    last = sum(pts < video_pts + segment.duration / 1_000_000 - .000001 for pts in timestamps)
+                    # Each covering audio playlist may include earlier/later
+                    # packets. Packet indexes avoid codec time-base rounding.
+                    command += [f"-bsf:a:{i-1}", f"noise=amount=0:drop='lt(n,{first})+gte(n,{last})'"]
+            if segment.key.method == "SAMPLE-AES" and not segment.init:
+                command += ["-bsf:v", "filter_units=remove_types=9"]
+            target = directory / "out.ts"
+            command += ["-c", "copy", "-muxdelay", "0", "-muxpreload", "0", "-output_ts_offset",
+                        f"{offset:.6f}", "-avoid_negative_ts", "disabled", "-mpegts_copyts", "1",
+                        "-f", "mpegts", str(target)]
+            async with self._media_sem:
+                rc, _err = await run_cmd(command)
+            if self.stopped or rc or not target.is_file() or target.stat().st_size < MIN_SEGMENT_BYTES:
+                raise web.HTTPBadGateway(text="no se pudo procesar el segmento HLS")
+            target.replace(out)
+            self._published[t] = segment.duration
+            self._last_mux = time.monotonic()
+            self.processing_s = self._last_mux - started
+            self._prune_cache()
+            return out
+
+
 class AppState:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -2122,7 +2362,7 @@ class AppState:
         async with self.lock:
             self.playlist.maybe_reload(self.cfg["default_ua"], self.cfg["referer"])
             ch = self.playlist.by_public_id.get(slug) or self.playlist.by_slug.get(slug)
-            if ch is None or not (ch.is_dash or ch.is_smooth):
+            if ch is None or not (ch.is_dash or ch.is_smooth or ch.is_hls):
                 raise web.HTTPNotFound(text="canal no encontrado")
             # Both URL forms must share the same producer and segment cache.
             slug = ch.slug
@@ -2143,7 +2383,7 @@ class AppState:
                         )
                     oldest = min(idle_sessions, key=lambda s: s.last_access)
                     await self._drop(oldest.ch.slug)
-                sess = ChannelSession(ch, self.cfg, self.origin)
+                sess = (HLSSession if ch.is_hls else ChannelSession)(ch, self.cfg, self.origin)
                 self.sessions[slug] = sess
             sess.touch()
             return sess
@@ -2307,7 +2547,7 @@ def render_playlist(playlist: Playlist, cfg: dict) -> str:
     lines = [playlist.header, ""]
     for ch in playlist.channels:
         lines.append(ch.extinf)
-        if ch.is_dash or ch.is_smooth:
+        if ch.is_dash or ch.is_smooth or ch.is_hls:
             lines.append(channel_url(cfg, ch.slug))
         else:
             lines.append(ch.url)
@@ -2496,13 +2736,17 @@ def session_encryption(sess) -> Optional[str]:
             schemes.append(scheme)
     if not schemes:
         return "CLEAR"
+    if getattr(sess.ch, "is_hls", False):
+        return "DRM · " + "/".join(s.upper() for s in schemes)
     if sess.ch.keys:
         return "DRM · ClearKey"
     return "DRM"
 
 
 def session_input_type(sess) -> str:
-    if getattr(sess.ch, "is_smooth", False):
+    if getattr(sess.ch, "is_hls", False):
+        input_type = "HLS"
+    elif getattr(sess.ch, "is_smooth", False):
         input_type = "ISML"
     elif getattr(sess.ch, "is_dash", True):
         input_type = "DASH"
