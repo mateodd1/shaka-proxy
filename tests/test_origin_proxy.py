@@ -2,6 +2,7 @@
 import asyncio
 import os
 import shutil
+import socket
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +42,25 @@ class OriginProxyTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(cmd[cmd.index('--noproxy') + 1], '')
                     self.assertNotIn('--interface', cmd)
 
+    async def test_manifest_proxy_only_applies_to_redirect_chain(self):
+        origin = self.make_origin(manifest_proxy_url='socks5h://proxy.invalid:1080')
+        ch = proxy.Channel('fixture', 'Fixture', '', 'https://origin.invalid/live.mpd')
+        calls = []
+
+        async def curl(cmd, timeout):
+            calls.append('--proxy' in cmd)
+            if len(calls) == 1:
+                Path(cmd[cmd.index('-D') + 1]).write_bytes(
+                    b'HTTP/1.1 302 Found\r\nLocation: /redirect.mpd\r\n\r\n')
+                return 0, b'302', b''
+            return await self.fake_curl(cmd, timeout)
+
+        with patch.object(proxy, 'run_cmd_out', side_effect=curl):
+            await origin.fetch_mpd(ch)
+            await origin.fetch_rel(ch, 'init.mp4', use_init_cache=True)
+            await origin.fetch_rel(ch, 'segment.m4s')
+        self.assertEqual(calls, [True, True, False, False])
+
     async def test_wireguard_keeps_precedence_and_bound_dns(self):
         origin = self.make_origin(proxy_url='socks5://proxy.example:1080',
                                   egress_bind='192.0.2.10', egress_dns='192.0.2.53')
@@ -79,8 +99,24 @@ class OriginProxyTests(unittest.IsolatedAsyncioTestCase):
     async def test_pooled_http_uses_local_http_and_socks_proxies_despite_no_proxy(self):
         await self.check_real_proxy_routing('aiohttp')
 
-    async def check_real_proxy_routing(self, transport):
-        for scheme in ('http', 'socks5', 'socks5h'):
+    async def test_socks_endpoint_is_resolved_for_each_new_connection(self):
+        lookup = socket.getaddrinfo
+        addresses = []
+
+        def resolve(host, *args, **kwargs):
+            if host == 'entry.invalid':
+                # First address is unavailable. The same session must re-resolve
+                # on its retry, and again after each Connection: close.
+                host = '127.0.0.2' if not addresses else '127.0.0.1'
+                addresses.append(host)
+            return lookup(host, *args, **kwargs)
+
+        with patch.object(socket, 'getaddrinfo', resolve), self.assertLogs(proxy.log):
+            await self.check_real_proxy_routing('aiohttp', endpoint='entry.invalid')
+        self.assertEqual(addresses, ['127.0.0.2'] + ['127.0.0.1'] * 4)
+
+    async def check_real_proxy_routing(self, transport, endpoint='127.0.0.1'):
+        for scheme in (('socks5h',) if endpoint != '127.0.0.1' else ('http', 'socks5', 'socks5h')):
             with self.subTest(scheme=scheme):
                 requests, destinations, tasks = [], [], []
                 host = '127.0.0.1' if scheme == 'socks5' else 'fixture.invalid'
@@ -127,8 +163,9 @@ class OriginProxyTests(unittest.IsolatedAsyncioTestCase):
 
                 server = await asyncio.start_server(connected, '127.0.0.1', 0)
                 port = server.sockets[0].getsockname()[1]
-                origin = self.make_origin(proxy_url=f'{scheme}://127.0.0.1:{port}',
+                origin = self.make_origin(proxy_url=f'{scheme}://{endpoint}:{port}',
                                           origin_transport=transport)
+                origin.cfg['cdn_retries'] = 2
                 ch = proxy.Channel('fixture', 'Fixture', '', f'http://{host}/live/Manifest')
                 try:
                     # Explicit proxy configuration must not be bypassed by the environment.

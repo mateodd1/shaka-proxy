@@ -2,7 +2,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from aiohttp import web
 
@@ -60,12 +60,27 @@ class PooledOriginTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_channel_failure_keeps_other_channels_pool_alive(self):
         await self.origin._http_hop(self.base + '/Manifest', {})
         session = self.origin.session
-        with patch.object(self.origin, 'recycle', new=AsyncMock()) as recycle:
-            await self.origin._note_fail()
-            await self.origin._note_fail()
-            recycle.assert_not_awaited()
+        self.origin.cdn_base['healthy'] = self.base + '/Manifest'
+        with patch.object(self.origin, '_http_hop', side_effect=TimeoutError), self.assertLogs(proxy.log):
+            for _ in range(8):
+                with self.assertRaises(TimeoutError):
+                    await self.origin._get(self.base + '/broken', {})
+        self.assertIn('healthy', self.origin.cdn_base)
+        self.assertEqual((await self.origin._get(self.base + '/healthy', {}))[0], 200)
         self.assertIs(self.origin.session, session)
         self.assertFalse(session.closed)
+
+    async def test_separate_manifest_pool_does_not_change_media_routing(self):
+        self.origin.cfg['manifest_proxy_url'] = self.base
+        ch = proxy.Channel('c', 'C', '', 'http://fixture.invalid/live.mpd')
+        await self.origin.fetch_mpd(ch)
+        self.assertTrue(self.paths[-1].startswith('http://fixture.invalid/live.mpd?'))
+        await self.origin.fetch_rel(ch, self.base + '/segment.m4s')
+        self.assertEqual(self.paths[-1], '/segment.m4s')
+        manifest, media = self.origin.manifest_session, self.origin.session
+        self.assertIsNot(manifest, media)
+        await self.origin.close()
+        self.assertTrue(manifest.closed and media.closed)
 
     async def test_bound_dns_is_cached_and_wireguard_precedes_proxy(self):
         self.origin.cfg.update(egress_bind='127.0.0.1', egress_dns='192.0.2.53',

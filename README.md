@@ -705,6 +705,27 @@ Esto permite controlar algunas cosas que son útiles cuando el servidor tiene va
 ```
 
 Si está configurado, las conexiones de origen pueden salir por ese proxy.
+Para usar un proxy únicamente en las peticiones de manifiestos, deja el proxy
+general vacío y configura `manifest_proxy_url`.
+
+```json
+{
+  "proxy_url": "",
+  "manifest_proxy_url": "socks5h://proxy.example:1080"
+}
+```
+
+La ruta del manifiesto se mantiene durante los reintentos y las redirecciones de
+DASH, Smooth y las listas HLS. Los segmentos y las inicializaciones mantienen la
+ruta general. Si se configura `egress_bind`, la interfaz local tiene prioridad
+sobre ambos proxies. Si el proxy falla, el servidor conserva la ruta configurada
+en los reintentos.
+
+El cliente SOCKS vuelve a resolver el nombre del proxy al abrir una conexión TCP.
+Las conexiones que siguen funcionando se reutilizan con `aiohttp`. Tras dos fallos
+de conexión consecutivos en la descarga de segmentos, el canal vuelve a solicitar
+su manifiesto con esperas de 5, 10, 20, 40 y hasta 60 segundos. Una entrega
+correcta restablece el intervalo. Los demás canales conservan sus conexiones.
 
 ## Bind a una IP
 
@@ -1017,6 +1038,7 @@ Ejemplo:
   "cdn_token_enabled": true,
 
   "proxy_url": "",
+  "manifest_proxy_url": "",
   "egress_bind": "",
   "egress_dns": "",
 
@@ -1054,7 +1076,8 @@ Las opciones principales:
 | `source_m3u` | M3U de entrada. |
 | `token_file` | Archivo del token dinámico. |
 | `cdn_token_enabled` | `true` activa el token CDN y su cuadro de estado; `false` desactiva ambos. Por defecto `true`. |
-| `proxy_url` | Proxy para el acceso al origen. |
+| `proxy_url` | Proxy general para el acceso al origen. |
+| `manifest_proxy_url` | Proxy opcional para manifiestos y listas. Si se deja vacío, se usa la ruta general. |
 | `egress_bind` | IP local usada para salir hacia el CDN. |
 | `egress_dns` | DNS utilizado con el egress. |
 | `referer` | Referer global. |
@@ -1069,7 +1092,7 @@ Las opciones principales:
 | `origin_connections` | Máximo de conexiones del transporte `aiohttp` (por defecto 512). |
 | `media_process_concurrency` | Máximo global de procesos FFmpeg/Shaka simultáneos (por defecto 16). |
 | `cpu_workers` | Procesos para analizar manifiestos y descifrar Smooth en varios núcleos; `0` usa el proceso principal y sus threads. |
-| `mux_backend` | `ffmpeg` (por defecto) o `pyav`, que remultiplexa dentro de los workers persistentes. Los subtítulos DVB usan FFmpeg. |
+| `mux_backend` | `ffmpeg` (por defecto) o `pyav`, que remultiplexa dentro de los workers persistentes. Con PyAV se conservan los subtítulos DVB y se dispone de respaldo por canal. |
 | `cdn_retries` | Reintentos para peticiones al CDN. |
 | `remux_timeout` | Timeout del remux. |
 | `segment_failures_before_skip` | Fallos antes de saltar un segmento. |
@@ -1221,8 +1244,17 @@ HTTP. La continuidad MPEG-TS usa un bucle nativo en el módulo compilado.
 
 `mux_backend: "pyav"` utiliza las bibliotecas de FFmpeg en esos mismos procesos,
 evitando arrancar un ejecutable por cada segmento. Conserva las pistas de audio,
-idiomas y el reloj compartido de vídeo/audio. Los segmentos con subtítulos DVB
-siguen utilizando el ejecutable FFmpeg. `av` se instala desde `requirements.txt`.
+idiomas y el reloj compartido de vídeo, audio y subtítulos DVB. Se aplica a DASH
+y Smooth. Si PyAV falla, falta una pista o la salida es demasiado pequeña, se
+reintenta el mismo segmento con FFmpeg en modo copia. Ese canal usa FFmpeg
+durante 60 segundos antes de volver a probar PyAV. `av` se instala desde
+`requirements.txt`. El valor predeterminado de `mux_backend` sigue siendo `ffmpeg`.
+
+Para entradas HLS, el reloj usa microsegundos enteros. Al actualizar la lista,
+se corrigen diferencias de redondeo de hasta 4 ms entre segmentos consecutivos.
+Se respetan las discontinuidades declaradas y los saltos mayores. Los contadores
+de continuidad se ajustan mediante `mmap` en el archivo temporal antes de publicar
+cada segmento en el directo. Cada conexión TS mantiene sus propios contadores.
 
 `/dev/shm` evita escrituras continuas al disco y necesita espacio y RAM para la
 caché y los archivos de trabajo. A 6 Mb/s y seis segmentos de 2 s, 200 canales

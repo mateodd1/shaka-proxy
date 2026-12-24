@@ -13,6 +13,7 @@ import html
 import io
 import json
 import logging
+import mmap
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from collections import OrderedDict
@@ -31,14 +32,14 @@ from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 from yarl import URL
 
 from aiohttp import ClientTimeout, TCPConnector, web
 from aiohttp.abc import AbstractResolver
-from aiohttp_socks import ProxyConnector, ProxyError, ProxyTimeoutError
+from aiohttp_socks import ProxyConnector, ProxyConnectionError, ProxyError, ProxyTimeoutError
 import aiohttp
 import cython
 
@@ -152,24 +153,14 @@ class EgressResolver(AbstractResolver):
         return None
 
 
-def socks_ipv4_url(url: str) -> str:
+def socks_endpoint(url: str) -> str:
+    # Let the SOCKS client resolve the proxy on each new TCP connection.
+    # A long-lived session must not pin the first DNS response. The target
+    # hostname still goes to the proxy when rdns is enabled.
     parsed = urlparse(url)
-    host = parsed.hostname
-    port = parsed.port or 1080
-    if not host:
-        return url
-    infos = socket.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
-    ip = infos[0][4][0]
-    user = parsed.username
-    password = parsed.password
-    auth = ""
-    if user is not None:
-        auth = quote(user, safe="")
-        if password is not None:
-            auth += ":" + quote(password, safe="")
-        auth += "@"
-    log.info("socks %s -> %s:%s", host, ip, port)
-    return f"{parsed.scheme}://{auth}{ip}:{port}"
+    if parsed.port is None:
+        return parsed._replace(netloc=parsed.netloc + ":1080").geturl()
+    return url
 
 
 def empty_dir(path: Path) -> None:
@@ -1024,27 +1015,6 @@ def release_idle_memory() -> None:
     trim(0)
 
 
-def abort_connector(connector) -> None:
-    if connector is None:
-        return
-    acquired = getattr(connector, "_acquired", None)
-    if acquired:
-        for proto in list(acquired):
-            try:
-                proto.abort()
-            except Exception:
-                pass
-    conns = getattr(connector, "_conns", None)
-    if conns:
-        for keyed in list(conns.values()):
-            for item in list(keyed):
-                proto = item[0] if isinstance(item, tuple) else item
-                try:
-                    proto.abort()
-                except Exception:
-                    pass
-
-
 async def read_body_limited(resp: aiohttp.ClientResponse, limit: int = CDN_BODY_MAX) -> bytes:
     cl = resp.content_length
     if cl is not None and cl > limit:
@@ -1126,7 +1096,7 @@ class DashOrigin:
         self.cdn_base: dict[str, str] = {}
         self.init_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
         self._sess_lock = asyncio.Lock()
-        self._fails = 0
+        self.manifest_session: Optional[aiohttp.ClientSession] = None
         # Segment download slots are shared across the service. Size this for
         # the number of live channels and the available origin bandwidth.
         concurrency = max(1, int(cfg.get("origin_concurrency", 4)))
@@ -1141,12 +1111,16 @@ class DashOrigin:
         self.cpu_pool = (ProcessPoolExecutor(cpu_workers, mp_context=multiprocessing.get_context("spawn"))
                          if cpu_workers else None)
 
-    def _make_session(self) -> aiohttp.ClientSession:
+    def _proxy_url(self, manifest: bool) -> str:
+        key = "manifest_proxy_url" if manifest else "proxy_url"
+        return (self.cfg.get(key) or "").strip()
+
+    def _make_session(self, manifest: bool = False) -> aiohttp.ClientSession:
         timeout = ClientTimeout(total=CDN_REQ_SEC, sock_connect=5, sock_read=CDN_REQ_SEC)
         connections = max(1, int(self.cfg.get("origin_connections", 512)))
         bind = (self.cfg.get("egress_bind") or "").strip()
         dns = (self.cfg.get("egress_dns") or "").strip()
-        proxy = (self.cfg.get("proxy_url") or "").strip()
+        proxy = self._proxy_url(manifest)
         if bind:
             resolver = EgressResolver(bind, dns) if dns else None
             connector = TCPConnector(
@@ -1162,7 +1136,7 @@ class DashOrigin:
             remote_dns = scheme in ("socks5h", "socks4a")
             proxy = proxy.replace("socks5h://", "socks5://", 1).replace("socks4a://", "socks4://", 1)
             connector = ProxyConnector.from_url(
-                socks_ipv4_url(proxy),
+                socks_endpoint(proxy),
                 rdns=remote_dns,
                 family=socket.AF_INET,
                 limit=connections,
@@ -1182,38 +1156,20 @@ class DashOrigin:
             log.info("egress wg bind=%s dns=%s transport=%s", bind, dns or "system", self.transport)
         self.session = None
 
-    async def recycle(self) -> None:
+    async def _http_hop(self, url: str, headers: dict[str, str],
+                        manifest: bool = False) -> tuple[int, bytes, str, str]:
         async with self._sess_lock:
-            old = self.session
-            self.session = self._make_session()
-            self._fails = 0
-            self.cdn_base.clear()
-        if old is not None:
-            try:
-                abort_connector(old.connector)
-            except Exception:
-                pass
-            try:
-                await asyncio.wait_for(old.close(), timeout=1)
-            except Exception:
-                pass
-        log.warning("cdn session recycled")
-
-    async def _note_fail(self) -> None:
-        self._fails += 1
-        # A pooled HTTP connector replaces broken connections itself. Closing
-        # the shared pool after one channel fails would interrupt every channel.
-        if self._fails >= 2 and self.transport == "curl":
-            await self.recycle()
-
-    async def _http_hop(self, url: str, headers: dict[str, str]) -> tuple[int, bytes, str, str]:
-        async with self._sess_lock:
-            if self.session is None or self.session.closed:
-                self.session = self._make_session()
-            session = self.session
+            if manifest:
+                if self.manifest_session is None or self.manifest_session.closed:
+                    self.manifest_session = self._make_session(True)
+                session = self.manifest_session
+            else:
+                if self.session is None or self.session.closed:
+                    self.session = self._make_session()
+                session = self.session
         # Preserve signed URLs and Smooth fragment paths exactly. Redirects
         # are resolved by _get so the final manifest remains the media base.
-        proxy = (self.cfg.get("proxy_url") or "").strip()
+        proxy = self._proxy_url(manifest)
         http_proxy = (proxy if not self.cfg.get("egress_bind") and
                       urlparse(proxy).scheme in ("http", "https") else None)
         async with session.get(URL(url, encoded=True), headers=headers,
@@ -1221,10 +1177,11 @@ class DashOrigin:
             body = await read_body_limited(resp)
             return resp.status, body, str(resp.url), resp.headers.get("Location", "")
 
-    async def _curl_hop(self, url: str, headers: dict[str, str]) -> tuple[int, bytes, str, str]:
+    async def _curl_hop(self, url: str, headers: dict[str, str],
+                        manifest: bool = False) -> tuple[int, bytes, str, str]:
         bind = (self.cfg.get("egress_bind") or "").strip()
         dns = (self.cfg.get("egress_dns") or "").strip()
-        proxy = (self.cfg.get("proxy_url") or "").strip()
+        proxy = self._proxy_url(manifest)
         parsed = urlparse(url)
         host = parsed.hostname or ""
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -1267,6 +1224,8 @@ class DashOrigin:
                 cmd += ["-H", f"{key}: {value}"]
             cmd.append(url)
             rc, out, err = await run_cmd_out(cmd, timeout=CDN_REQ_SEC + 2)
+            if rc == 28:
+                raise TimeoutError("curl request timed out")
             if rc != 0:
                 raise OSError(err.decode("utf-8", "replace")[:200] or f"curl rc={rc}")
             try:
@@ -1299,7 +1258,8 @@ class DashOrigin:
             except OSError:
                 pass
 
-    async def _get(self, url: str, headers: dict[str, str]) -> tuple[int, bytes, str]:
+    async def _get(self, url: str, headers: dict[str, str], *,
+                   manifest: bool = False) -> tuple[int, bytes, str]:
         delay = 0.2
         last_exc: Optional[BaseException] = None
         attempts = max(1, int(self.cfg.get("cdn_retries", 3)))
@@ -1308,14 +1268,14 @@ class DashOrigin:
                 current = url
                 for _hop in range(6):
                     hop = self._http_hop if self.transport == "aiohttp" else self._curl_hop
-                    status, body, final, loc = await hop(current, headers)
+                    status, body, final, loc = await hop(current, headers, manifest)
                     if loc and status in (301, 302, 303, 307, 308):
                         current = urljoin(str(final), loc)
                         continue
-                    self._fails = 0
                     return status, body, current
                 return 0, b"", current
             except (
+                ProxyConnectionError,
                 ProxyTimeoutError,
                 ProxyError,
                 asyncio.TimeoutError,
@@ -1329,7 +1289,6 @@ class DashOrigin:
                     log.warning("cdn retry %s/%s %s", attempt + 1, attempts, exc)
                 else:
                     log.warning("cdn failed after %s attempts: %s", attempts, exc)
-                await self._note_fail()
                 if attempt + 1 < attempts:
                     await asyncio.sleep(delay)
                 delay = min(delay * 1.7, 2.0)
@@ -1338,13 +1297,14 @@ class DashOrigin:
         raise web.HTTPBadGateway(text="CDN sin respuesta")
 
     async def close(self) -> None:
-        sess = self.session
-        self.session = None
-        if sess is not None:
-            try:
-                await asyncio.wait_for(sess.close(), timeout=2)
-            except Exception:
-                pass
+        sessions = self.session, self.manifest_session
+        self.session = self.manifest_session = None
+        for session in sessions:
+            if session is not None:
+                try:
+                    await asyncio.wait_for(session.close(), timeout=2)
+                except Exception:
+                    pass
         pool, self.cpu_pool = self.cpu_pool, None
         if pool is not None:
             await asyncio.to_thread(pool.shutdown, wait=True, cancel_futures=True)
@@ -1385,14 +1345,20 @@ class DashOrigin:
             headers[key] = value
         return headers
 
+    async def _get_manifest(self, url: str, headers: dict[str, str]) -> tuple[int, bytes, str]:
+        # A separate proxy applies to the whole redirect chain, never to media.
+        if self._proxy_url(True) and not (self.cfg.get("egress_bind") or "").strip():
+            return await self._get(url, headers, manifest=True)
+        return await self._get(url, headers)
+
     async def fetch_mpd(self, ch: Channel) -> bytes:
         headers = self.headers_for(ch)
         url = ch.url
         sep = "&" if "?" in url else "?"
         bust = f"{url}{sep}_={int(time.time() * 1000)}"
-        status, body, final = await self._get(bust, headers)
+        status, body, final = await self._get_manifest(bust, headers)
         if status != 200:
-            status, body, final = await self._get(url, headers)
+            status, body, final = await self._get_manifest(url, headers)
         if status != 200:
             raise web.HTTPBadGateway(text=f"MPD HTTP {status}")
         self.cdn_base[ch.slug] = final
@@ -1467,6 +1433,9 @@ class ChannelSession:
         self._published: dict[int, int] = {}
         self._skip_t: set[int] = set()
         self._fail_t: dict[int, int] = {}
+        self._copy_until = 0.0
+        self._media_retry_delay = 0
+        self._media_failures = 0
         self._last_mux = time.monotonic()
         self._edge_seen: Optional[int] = None
         self._edge_since = time.monotonic()
@@ -1936,20 +1905,11 @@ class ChannelSession:
                 str(tmp_out),
             ]
             async with self._media_sem:
-                if self.cfg.get("mux_backend", "ffmpeg") == "pyav" and not texts:
-                    args = (str(vdec), [(str(path), iso639(audio.lang)) for audio, path in ready_audio],
-                            str(tmp_out), self.ts_origin_t, max(video.timescale, 1))
-                    pool = getattr(self.origin, "cpu_pool", None)
-                    try:
-                        if pool is None:
-                            await asyncio.to_thread(media_mux.remux_mp4, *args)
-                        else:
-                            await asyncio.get_running_loop().run_in_executor(pool, media_mux.remux_mp4, *args)
-                        rc, err = 0, b""
-                    except Exception as exc:
-                        rc, err = 1, str(exc).encode("utf-8", "replace")
-                else:
-                    rc, err = await run_cmd(mux)
+                args = (str(vdec), [(str(path), iso639(audio.lang)) for audio, path in ready_audio],
+                        str(tmp_out), self.ts_origin_t, max(video.timescale, 1),
+                        [(str(tmpdir / f"s{i}.ts"), iso639(track.lang))
+                         for i, (track, _) in enumerate(texts)], t, int(subtitles.TS_BASE))
+                rc, err = await self._mux_tracks(tmp_out, mux, args)
             if self.stopped:
                 shutil.rmtree(tmpdir, ignore_errors=True)
                 raise web.HTTPBadGateway(text="canal parado")
@@ -1968,6 +1928,27 @@ class ChannelSession:
             shutil.rmtree(tmpdir, ignore_errors=True)
             self._prune_cache()
             return out
+
+    async def _mux_tracks(self, target: Path, command: list[str], args: tuple) -> tuple[int, bytes]:
+        if self.cfg.get("mux_backend") == "pyav" and time.monotonic() >= self._copy_until:
+            try:
+                pool = getattr(self.origin, "cpu_pool", None)
+                job = asyncio.get_running_loop().run_in_executor(pool, media_mux.remux_mp4, *args)
+                try:
+                    await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    # _segment_work must not unlink files while libav is using them.
+                    await asyncio.gather(job, return_exceptions=True)
+                    raise
+                if not target.is_file() or target.stat().st_size < MIN_SEGMENT_BYTES:
+                    raise ValueError("empty remux")
+                return 0, b""
+            except Exception as exc:
+                self._copy_until = time.monotonic() + 60
+                log.warning("pyav fallback %s %s", self.ch.slug, type(exc).__name__)
+                target.unlink(missing_ok=True)
+        # Retry the very same segment with the existing stream-copy command.
+        return await run_cmd(command)
 
     def _prune_cache(self) -> None:
         keep = set(sorted(self._published)[-self.window:])
@@ -1998,10 +1979,16 @@ class ChannelSession:
 
     async def _recover_origin(self) -> None:
         self.mpd_at = 0
-        if getattr(self.origin, "transport", "curl") == "aiohttp":
-            self.origin.cdn_base.pop(self.ch.slug, None)
-        else:
-            await self.origin.recycle()
+        # cURL has no persistent connection to recycle. aiohttp discards
+        # broken sockets itself. Never clear another channel's media base.
+        self.origin.cdn_base.pop(self.ch.slug, None)
+
+    def _media_timeout(self) -> int:
+        self._media_failures += 1
+        if self._media_failures < 2:
+            return 0
+        self._media_retry_delay = min(60, max(5, self._media_retry_delay * 2))
+        return self._media_retry_delay
 
     async def _producer(self) -> None:
         log.info("producer %s", self.ch.slug)
@@ -2045,11 +2032,20 @@ class ChannelSession:
                         async with asyncio.timeout(remux_timeout):
                             await self.remux(want_t)
                         self._last_mux = time.monotonic()
+                        self._media_failures = self._media_retry_delay = 0
                         self._fail_t.pop(want_t, None)
                         self._next_t = want_t + pending[1]
                         produced = True
                     except Exception as exc:
                         log.warning("producer remux %s t=%s: %s %s", self.ch.slug, want_t, type(exc).__name__, exc)
+                        if isinstance(exc, (TimeoutError, aiohttp.ClientConnectionError,
+                                            ProxyConnectionError, ProxyTimeoutError)):
+                            delay = self._media_timeout()
+                            if delay:
+                                await self._recover_origin()
+                                self._prune_cache()
+                                await asyncio.sleep(delay)
+                                continue
                         self._fail_t[want_t] = self._fail_t.get(want_t, 0) + 1
                         failures_before_skip = max(1, int(self.cfg.get("segment_failures_before_skip", 2)))
                         if self._fail_t[want_t] >= failures_before_skip:
@@ -2064,6 +2060,7 @@ class ChannelSession:
             except web.HTTPException as exc:
                 log.warning("producer %s: %s", self.ch.slug, exc)
             except (
+                ProxyConnectionError,
                 ProxyTimeoutError,
                 ProxyError,
                 asyncio.TimeoutError,
@@ -2087,12 +2084,13 @@ class ChannelSession:
             return None
         if self._next_t is None:
             self._next_t = self._join_t(closed)
-        if self._next_t < closed[0][0]:
+        tolerance = hls.CLOCK_TOLERANCE if isinstance(self, HLSSession) else 0
+        if self._next_t + tolerance < closed[0][0]:
             self.expired_segments += 1
             log.warning("segments expired %s expected=%s available=%s", self.ch.slug, self._next_t, closed[0][0])
             self._next_t = closed[0][0]
         for t, d in closed:
-            if t < self._next_t:
+            if t < self._next_t - min(tolerance, d // 2):
                 continue
             path = self.hls_dir / f"seg_{t}.ts"
             if t in self._skip_t or (path.is_file() and path.stat().st_size > MIN_SEGMENT_BYTES):
@@ -2116,6 +2114,7 @@ class HLSSession(ChannelSession):
 
     def __init__(self, ch: Channel, cfg: dict, origin: DashOrigin):
         super().__init__(ch, cfg, origin)
+        self._published_cc = TSContinuity()
         self.hls_streams = []
         self.hls_segments = {}
         self.hls_audio = []
@@ -2126,8 +2125,22 @@ class HLSSession(ChannelSession):
         self.hls_segments.clear()
         self.hls_audio.clear()
 
+    def _publish_ts(self, target: Path, out: Path, t: int) -> None:
+        # The producer runs in order. A late request for an older segment
+        # must not rewind the counters for the live edge.
+        if not self._published or t > max(self._published):
+            continuity = TSContinuity(self._published_cc.counters)
+            with target.open("r+b") as output:
+                with mmap.mmap(output.fileno(), 0, access=mmap.ACCESS_WRITE) as data:
+                    continuity.rewrite_in_place(data)
+            target.replace(out)
+            self._published_cc = continuity
+        else:
+            target.replace(out)
+
     async def _hls_get(self, url: str) -> tuple[bytes, str]:
-        status, body, final = await self.origin._get(url, self.origin.headers_for(self.ch))
+        get = self.origin._get_manifest if self.cfg.get("manifest_proxy_url") else self.origin._get
+        status, body, final = await get(url, self.origin.headers_for(self.ch))
         if status != 200:
             raise web.HTTPBadGateway(text=f"HLS HTTP {status}")
         return body, final
@@ -2137,26 +2150,30 @@ class HLSSession(ChannelSession):
         self.hls_streams.clear()
 
     def _hls_timeline(self, segments, previous, anchor=None):
-        by_seq = {segment.sequence: t for t, segment in previous.items()}
+        prior = {seg.sequence: (t, seg) for t, seg in previous.items()}
         result = {}
-        first = segments[0]
-        if first.timestamp is not None:
-            cursor = first.timestamp
-        elif first.sequence in by_seq:
-            cursor = by_seq[first.sequence]
-        elif previous:
-            last_t, last = max(previous.items())
-            cursor = last_t + (first.sequence - last.sequence) * last.duration
-        elif anchor:
-            at, reference = min(anchor.items())
-            cursor = at + (first.sequence - reference.sequence) * reference.duration
-        else:
-            cursor = first.sequence * first.duration
-        for segment in segments:
-            # Preserve the established clock when a sliding playlist overlaps.
-            cursor = by_seq.get(segment.sequence, segment.timestamp if segment.timestamp is not None else cursor)
-            result[cursor] = segment
-            cursor += segment.duration
+        last = None
+        for seg in segments:
+            start = seg.timestamp
+            known = prior.get(seg.sequence)
+            preceding = last if last is not None else prior.get(seg.sequence - 1)
+            if known and known[1].discontinuity == seg.discontinuity:
+                if start is None or abs(start - known[0]) <= hls.CLOCK_TOLERANCE:
+                    start = known[0]
+            elif preceding and preceding[1].sequence + 1 == seg.sequence:
+                t, prev = preceding
+                expected = t + prev.duration
+                if start is None or (prev.discontinuity == seg.discontinuity and
+                                     abs(start - expected) <= hls.CLOCK_TOLERANCE):
+                    start = expected
+            if start is None:
+                if previous or anchor:
+                    t, ref = max(previous.items()) if previous else min(anchor.items())
+                    start = t + (seg.sequence - ref.sequence) * ref.duration
+                else:
+                    start = seg.sequence * seg.duration
+            result[start] = seg
+            last = (start, seg)
         return result
 
     async def refresh(self) -> None:
@@ -2340,7 +2357,7 @@ class HLSSession(ChannelSession):
                 rc, _err = await run_cmd(command)
             if self.stopped or rc or not target.is_file() or target.stat().st_size < MIN_SEGMENT_BYTES:
                 raise web.HTTPBadGateway(text="no se pudo procesar el segmento HLS")
-            target.replace(out)
+            self._publish_ts(target, out, t)
             self._published[t] = segment.duration
             self._last_mux = time.monotonic()
             self.processing_s = self._last_mux - started
@@ -2468,24 +2485,30 @@ async def gather_owned(*aws):
 
 
 class TSContinuity:
-    """Each HTTP connection owns counters; shared cached segments stay intact."""
+    """One counter table per publisher or HTTP connection."""
 
-    def __init__(self):
+    def __init__(self, previous=None):
         # 255 means unseen. Fixed PID storage lets the compiled loop rewrite
         # packets without allocating Python integers or doing a dict lookup.
-        self.counters = bytearray([255]) * 8192
+        self.counters = previous.copy() if previous is not None else bytearray([255]) * 8192
+
+    def rewrite(self, data: bytes) -> bytes:
+        output = bytearray(data)
+        self.rewrite_in_place(output)
+        return bytes(output)
 
     @cython.boundscheck(False)
     @cython.wraparound(False)
     @cython.locals(pos=cython.Py_ssize_t, pid=cython.int, control=cython.int,
                    cc=cython.int, previous=cython.int)
-    def rewrite(self, data: bytes) -> bytes:
-        if len(data) % 188:
-            raise ValueError("MPEG-TS incompleto")
-        output = bytearray(data)
+    def rewrite_in_place(self, output) -> None:
         buffer: cython.uchar[::1] = output
+        if len(buffer) % 188:
+            raise ValueError("MPEG-TS incompleto")
         counters: cython.uchar[::1] = self.counters
-        for pos in range(0, len(output), 188):
+        if len(counters) != 8192:
+            raise ValueError("tabla de continuidad MPEG-TS incompleta")
+        for pos in range(0, len(buffer), 188):
             if buffer[pos] != 0x47:
                 raise ValueError("MPEG-TS fuera de sincronía")
             pid = ((buffer[pos + 1] & 31) << 8) | buffer[pos + 2]
@@ -2498,7 +2521,6 @@ class TSContinuity:
                 cc = (previous + bool(control & 1)) & 15
             buffer[pos + 3] = (buffer[pos + 3] & 240) | cc
             counters[pid] = cc
-        return bytes(output)
 
 
 # Seconds of ready media a new client starts with, and the most it may run

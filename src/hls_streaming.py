@@ -6,8 +6,20 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import unquote, urljoin, urlparse
+
+
+# All HLS times are in microseconds. PROGRAM-DATE-TIME is often rounded
+# to milliseconds, even on playlists with fractional EXTINF durations.
+CLOCK_TOLERANCE = 4_000
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _timestamp_us(value: str) -> int:
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    delta = stamp.astimezone(timezone.utc) - _EPOCH
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
 class HLSError(ValueError):
@@ -159,7 +171,7 @@ def parse_media(body: bytes, base: str) -> list[Segment]:
         elif line.startswith("#EXT-X-BYTERANGE:"):
             byterange = line.split(":", 1)[1]
         elif line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
-            timestamp = round(datetime.fromisoformat(line.split(":", 1)[1].replace("Z", "+00:00")).timestamp() * 1_000_000)
+            timestamp = _timestamp_us(line.split(":", 1)[1])
         elif line.startswith("#EXTINF:"):
             seconds = float(line.split(":", 1)[1].split(",", 1)[0])
             if not math.isfinite(seconds) or seconds <= 0:

@@ -255,6 +255,12 @@ class SmoothMediaTests(unittest.IsolatedAsyncioTestCase):
         self.check_continuous(await self.probe(session), frames=100)
 
     async def test_ttml_stream_becomes_dvb_subtitles_in_the_ts(self):
+        await self.check_dvb_subtitles('ffmpeg')
+
+    async def test_pyav_preserves_dvb_subtitles_and_timestamps(self):
+        await self.check_dvb_subtitles('pyav')
+
+    async def check_dvb_subtitles(self, backend):
         video_chunks = [line for line in self.manifest.decode().split('<StreamIndex')[1].splitlines() if line.startswith('<c ')]
         text_index = ('<StreamIndex Type="text" Subtype="SUBT" Name="text" Language="spa" '
                       'Url="QualityLevels({bitrate})/Fragments(text={start time})">'
@@ -266,8 +272,10 @@ class SmoothMediaTests(unittest.IsolatedAsyncioTestCase):
             doc = subtitles_test.ttml((f'{start + .5:.3f}s', f'{start + 1.5:.3f}s', f'Cue {t}'))
             return subtitles_test.fragment([(20_000_000, doc)])
         session = self.make_session(manifest=manifest, text=text)
+        session.cfg['mux_backend'] = backend
         self.assertEqual([(s.kind, s.lang, s.codecs) for s in session.texts], [('text', 'spa', 'ttml')])
         output = b''.join([(await session.remux(t)).read_bytes() for t, _d in session.video.entries[:2]])
+        self.assertEqual(session._copy_until, 0)
         result = await asyncio.to_thread(
             subprocess.run, [FFPROBE, '-v', 'error', '-show_entries', 'stream=codec_type,codec_name:stream_tags=language'
                              ':subtitle=pts,num_rects', '-of', 'json', 'pipe:0'],
